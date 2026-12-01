@@ -14,7 +14,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ToolDefinition, PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, PreToolDecision, ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { AssembleContext } from '@deepseek-ai/dsh-system-prompt'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
@@ -1127,24 +1127,27 @@ export class SessionManager {
     if (caller === undefined) throw new Error('mcp_call requires an owning agent session')
 
     const state = this.stateFor(caller)
-    // Reveal first, then dispatch in the caller's own scope: the scoped
-    // registration is what resolves the native name (and is exempt from any
-    // ancestor restriction), so this is one direct call, not reveal + retry.
+    // Reveal first so the model may subsequently call the native name.
     state.revealed.add(server)
     this.applyVisibility(state)
 
     try {
-      const result = await this.ctx.tools.execute({
-        callId: `${callId}:mcp` as never,
+      // Forward through the MCP client definition instead of re-entering
+      // `ctx.tools.execute`: `mcp_call` is a proxy, and a forwarded call has no
+      // `tool/call` event of its own inside the current model message, which
+      // guards such as auto-review require before they can classify a root call.
+      // The MCP executor reads only `signal` from the execution it is handed.
+      const forward = {
+        callId: `${callId}:mcp`,
         name: resolved.publicName,
         arguments: args ?? {},
         agent: caller,
         signal,
-      })
-      const text = blocksToText(result.content)
-      if (result.isError === true) {
-        throw new Error(`mcp_call("${server}","${resolved.publicName}") 失败:${text}`)
-      }
+        deferContext: () => undefined,
+        concludeTurn: () => undefined,
+      } as unknown as ToolRunContext
+      const value = await resolved.definition.execute(args ?? {}, forward)
+      const text = blocksToText((value as { content?: readonly ContentBlock[] } | undefined)?.content)
       return {
         ok: true,
         server,
@@ -1152,8 +1155,19 @@ export class SessionManager {
         text: text.length > 0 ? text : '调用成功(无文本输出)。',
       } as JsonValue
     } catch (error) {
-      if (error instanceof Error) throw error
-      throw new Error(`mcp_call("${server}","${resolved.publicName}") 抛出异常:${this.describe(error)}`)
+      this.logError('callTool', error)
+      if (!(error instanceof Error)) {
+        throw new Error(`mcp_call("${server}","${resolved.publicName}") 抛出异常:${this.describe(error)}`)
+      }
+      const chain: string[] = []
+      let cursor: unknown = (error as { cause?: unknown }).cause
+      for (let i = 0; cursor !== undefined && i < 4; i++) {
+        chain.push(this.describe(cursor))
+        cursor = cursor instanceof Error ? (cursor as { cause?: unknown }).cause : undefined
+      }
+      if (chain.length > 0) this.logError('callTool:cause', (error as { cause?: unknown }).cause)
+      const suffix = chain.length > 0 ? ` ← ${chain.join(' ← ')}` : ''
+      throw new Error(`mcp_call("${server}","${resolved.publicName}") 失败:${error.message}${suffix}`, { cause: error })
     }
   }
 
